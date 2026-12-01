@@ -48,10 +48,10 @@ PY
 
 state_set() {
   local key="$1" value="$2"
-  printf '%s\0%s' "$key" "$value" | python - "$STATE_FILE" <<'PY'
+  printf '%s\\0%s' "$key" "$value" | python -c '
 import json, os, sys, tempfile
 path = sys.argv[1]
-raw = sys.stdin.buffer.read().split(b"\0", 1)
+raw = sys.stdin.buffer.read().split(b"\\0", 1)
 if len(raw) != 2:
     raise SystemExit("Invalid state input")
 key, value = (part.decode() for part in raw)
@@ -67,13 +67,13 @@ try:
     os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
-        f.write("\n")
+        f.write("\\n")
     os.replace(temporary, path)
     os.chmod(path, 0o600)
 finally:
     if os.path.exists(temporary):
         os.unlink(temporary)
-PY
+' "$STATE_FILE"
 }
 
 ask_value() {
