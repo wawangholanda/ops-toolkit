@@ -8,7 +8,7 @@
 - name: Verify registered GitLab Runners
   ansible.builtin.command:
     argv:
-      - gitlab-runner
+      - "{{ gitlab_runner_binary }}"
       - verify
   register: gitlab_runner_verify
   changed_when: false
