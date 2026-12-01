@@ -4,6 +4,9 @@ gitlab_runner_package_state: present
 gitlab_runner_service_enabled: true
 gitlab_runner_service_state: started
 
+# Use the package-managed GitLab Runner binary on Debian and Ubuntu.
+gitlab_runner_binary: /usr/bin/gitlab-runner
+
 # GitLab instance and runner identity.
 gitlab_runner_gitlab_url: "https://gitlab.com"
 gitlab_runner_name: "{{ inventory_hostname }}"
