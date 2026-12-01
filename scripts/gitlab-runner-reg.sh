@@ -9,6 +9,8 @@ cd "$ROOT_DIR"
 INVENTORY="ansible/inventory/dev/hosts.yml"
 PLAYBOOK="ansible/playbooks/gitlab-runner.yml"
 ANSIBLE_PLAYBOOK="${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/ansible-playbook}"
+STATE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ops-toolkit"
+STATE_FILE="$STATE_DIR/gitlab-runner-reg.json"
 
 if [[ -z "${VIRTUAL_ENV:-}" || ! -x "$ANSIBLE_PLAYBOOK" ]]; then
   echo "ERROR: Aktifkan virtual environment yang berisi Ansible."
@@ -23,7 +25,101 @@ for cmd in ssh python mktemp; do
   }
 done
 
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+touch "$STATE_FILE"
+chmod 600 "$STATE_FILE"
+
+# State berada di luar repository, dengan permission ketat. Nilai rahasia
+# tidak pernah dimasukkan ke argumen proses atau ditampilkan saat prompt.
+state_get() {
+  python - "$STATE_FILE" "$1" <<'PY'
+import json, os, sys
+path, key = sys.argv[1:3]
+try:
+    with open(path, encoding="utf-8") as f:
+        value = json.load(f).get(key, "")
+except (OSError, ValueError):
+    value = ""
+if value is not None:
+    sys.stdout.write(str(value))
+PY
+}
+
+state_set() {
+  local key="$1" value="$2"
+  printf '%s\0%s' "$key" "$value" | python - "$STATE_FILE" <<'PY'
+import json, os, sys, tempfile
+path = sys.argv[1]
+raw = sys.stdin.buffer.read().split(b"\0", 1)
+if len(raw) != 2:
+    raise SystemExit("Invalid state input")
+key, value = (part.decode() for part in raw)
+try:
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+except (OSError, ValueError):
+    data = {}
+data[key] = value
+directory = os.path.dirname(path)
+fd, temporary = tempfile.mkstemp(prefix=".runner-state-", dir=directory)
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(temporary, path)
+    os.chmod(path, 0o600)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)
+PY
+}
+
+ask_value() {
+  local variable="$1" key="$2" prompt="$3" secret="$4" default="${5:-}"
+  local saved="" value="" choice=""
+  saved="$(state_get "$key")"
+
+  if [[ -n "$saved" ]]; then
+    if [[ "$secret" == "true" ]]; then
+      read -r -p "$prompt [Enter=gunakan tersimpan, n=ubah]: " choice
+    else
+      read -r -p "$prompt [tersimpan: $saved; Enter=gunakan, n=ubah]: " choice
+    fi
+    if [[ "$choice" =~ ^[Nn]$ ]]; then
+      if [[ "$secret" == "true" ]]; then
+        read -r -s -p "$prompt: " value
+        echo
+      else
+        read -r -p "$prompt: " value
+      fi
+    else
+      value="$saved"
+    fi
+  else
+    if [[ "$secret" == "true" ]]; then
+      read -r -s -p "$prompt: " value
+      echo
+    elif [[ -n "$default" ]]; then
+      read -r -p "$prompt [$default]: " value
+    else
+      read -r -p "$prompt: " value
+    fi
+  fi
+
+  if [[ -z "$value" && -n "$default" ]]; then
+    value="$default"
+  fi
+  state_set "$key" "$value"
+  printf -v "$variable" '%s' "$value"
+}
+
 echo "=== GitLab Runner Quick Start ==="
+echo
+echo "Jawaban terakhir dapat digunakan kembali."
+echo "Token/password tidak ditampilkan saat memilih nilai tersimpan."
+echo "State file: $STATE_FILE (permission 600; disimpan lokal tanpa enkripsi)."
 echo
 
 if [[ -f "$INVENTORY" ]]; then
@@ -32,8 +128,8 @@ if [[ -f "$INVENTORY" ]]; then
   [[ "$overwrite" =~ ^[Yy]$ ]] || exit 0
 fi
 
-read -r -p "IP atau hostname server Runner: " server
-read -r -p "Username SSH: " ssh_user
+ask_value server server "IP atau hostname server Runner" false
+ask_value ssh_user ssh_user "Username SSH" false
 
 [[ -n "$server" && -n "$ssh_user" ]] || {
   echo "ERROR: IP/hostname dan username SSH wajib diisi."
@@ -48,51 +144,43 @@ if [[ "$server" == "192.0.2."* ||
 fi
 
 echo
-echo "Pilih executor:"
-echo "  1) Docker (default)"
-echo "  2) Shell"
-read -r -p "Pilihan [1]: " choice
-case "${choice:-1}" in
-  1) executor="docker" ;;
-  2) executor="shell" ;;
+ask_value executor executor "Executor (docker/shell)" false "docker"
+case "$executor" in
+  docker|shell) ;;
   *) echo "ERROR: Pilihan executor tidak valid."; exit 1 ;;
 esac
 
 echo
-read -r -p "Nama runner: " runner_name
+ask_value runner_name runner_name "Nama runner" false
 [[ -n "$runner_name" ]] || {
   echo "ERROR: Nama runner wajib diisi."
   exit 1
 }
 
-read -r -p "Tag runner (pisahkan dengan koma): " runner_tags_input
+ask_value runner_tags_input runner_tags "Tag runner (pisahkan dengan koma)" false
 [[ -n "$runner_tags_input" ]] || {
   echo "ERROR: Minimal satu tag runner wajib diisi."
   exit 1
 }
 
 echo
-read -r -p "URL GitLab [https://gitlab.com]: " gitlab_url
-gitlab_url="${gitlab_url:-https://gitlab.com}"
-
+ask_value gitlab_url gitlab_url "URL GitLab" false "https://gitlab.com"
 if [[ ! "$gitlab_url" =~ ^https://[^/]+/?$ ]]; then
   echo "ERROR: Gunakan URL dasar HTTPS, misalnya https://gitlab.com"
   exit 1
 fi
 
 echo "Buat Runner di GitLab terlebih dahulu, lalu masukkan authentication token."
-read -r -s -p "GitLab Runner authentication token: " gitlab_token
-echo
-
+ask_value gitlab_token gitlab_token "GitLab Runner authentication token" true
 [[ -n "$gitlab_token" ]] || {
   echo "ERROR: Token tidak boleh kosong."
   exit 1
 }
 
 echo
-echo "Target : $ssh_user@$server"
+echo "Target  : $ssh_user@$server"
 echo "Executor: $executor"
-echo "GitLab : $gitlab_url"
+echo "GitLab  : $gitlab_url"
 read -r -p "Lanjutkan? [y/N] " confirm
 [[ "$confirm" =~ ^[Yy]$ ]] || {
   unset gitlab_token
@@ -102,25 +190,8 @@ read -r -p "Lanjutkan? [y/N] " confirm
 
 mkdir -p "$(dirname "$INVENTORY")"
 
-# Inventory lokal diabaikan oleh Git dan dibatasi hanya untuk pemilik file.
-cat > "$INVENTORY" <<INVENTORY_EOF
----
-all:
-  children:
-    gitlab_runners:
-      hosts:
-        runner01:
-          ansible_host: "$server"
-          ansible_user: "$ssh_user"
-INVENTORY_EOF
-chmod 600 "$INVENTORY"
-
 echo
-
-echo
-read -r -p "Path private SSH key [~/.ssh/id_rsa]: " ssh_key_path
-ssh_key_path="${ssh_key_path:-~/.ssh/id_rsa}"
-
+ask_value ssh_key_path ssh_key_path "Path private SSH key" false "~/.ssh/id_rsa"
 if [[ "$ssh_key_path" == "~" ]]; then
   ssh_key_path="$HOME"
 elif [[ "$ssh_key_path" == "~/"* ]]; then
@@ -152,8 +223,7 @@ if [[ -f "$ssh_key_path" && -r "$ssh_key_path" ]]; then
       "$ssh_target" true; then
     ssh_auth="key"
     echo "SSH key berhasil."
-    read -r -s -p "Password sudo untuk $ssh_user: " sudo_password
-    echo
+    ask_value sudo_password sudo_password "Password sudo untuk $ssh_user" true
   else
     echo "SSH key gagal digunakan; beralih ke password SSH."
   fi
@@ -169,9 +239,7 @@ if [[ "$ssh_auth" == "password" ]]; then
     exit 1
   fi
 
-  read -r -s -p "Password SSH (juga digunakan untuk sudo): " ssh_password
-  echo
-
+  ask_value ssh_password ssh_password "Password SSH (juga digunakan untuk sudo)" true
   [[ -n "$ssh_password" ]] || {
     echo "ERROR: Password tidak boleh kosong."
     exit 1
@@ -191,10 +259,10 @@ if [[ "$ssh_auth" == "password" ]]; then
   fi
 
   sudo_password="$ssh_password"
+  state_set sudo_password "$sudo_password"
   echo "Login SSH berhasil."
 fi
 
-# Tulis inventory setelah metode autentikasi diketahui.
 cat > "$INVENTORY" <<INVENTORY_EOF
 ---
 all:
@@ -210,7 +278,6 @@ if [[ "$ssh_auth" == "key" ]]; then
   printf '          ansible_ssh_private_key_file: "%s"\n' \
     "$ssh_key_path" >> "$INVENTORY"
 fi
-
 chmod 600 "$INVENTORY"
 
 [[ -n "$sudo_password" ]] || {
@@ -220,47 +287,14 @@ chmod 600 "$INVENTORY"
 
 if [[ "$ssh_auth" == "password" ]] &&
    ! command -v sshpass >/dev/null 2>&1; then
-  echo
-  echo "Password SSH memerlukan sshpass untuk Ansible."
-
-  case "$(uname -s)" in
-    Darwin)
-      echo "macOS:"
-      echo "  brew install hudochenkov/sshpass/sshpass"
-      ;;
-    Linux)
-      if command -v apt-get >/dev/null 2>&1; then
-        echo "Debian/Ubuntu/Kali:"
-        echo "  sudo apt update && sudo apt install -y sshpass"
-      elif command -v dnf >/dev/null 2>&1; then
-        echo "Fedora/RHEL:"
-        echo "  sudo dnf install sshpass"
-      elif command -v pacman >/dev/null 2>&1; then
-        echo "Arch Linux:"
-        echo "  sudo pacman -S sshpass"
-      elif command -v zypper >/dev/null 2>&1; then
-        echo "openSUSE:"
-        echo "  sudo zypper install sshpass"
-      else
-        echo "Pasang sshpass menggunakan package manager distribusimu."
-      fi
-      ;;
-    *)
-      echo "Pasang sshpass secara manual untuk OS ini."
-      ;;
-  esac
-
+  echo "ERROR: sshpass belum terpasang."
   unset gitlab_token
-  echo "Instal dependensi tersebut, lalu jalankan quick-start kembali."
   exit 1
 fi
 
-# Rahasia hanya berada di file sementara berizin 0600, bukan inventory atau Git.
 secret_file="$(mktemp "${TMPDIR:-/tmp}/mydevops-runner-vars.XXXXXX")"
 chmod 600 "$secret_file"
 
-
-# Kirim rahasia melalui stdin, bukan argumen proses atau environment variable.
 printf '%s\0%s\0%s\0%s\0%s\0%s\0%s' \
   "$gitlab_url" "$gitlab_token" "$executor" "$runner_name" \
   "$runner_tags_input" "$ssh_password" "$sudo_password" |
