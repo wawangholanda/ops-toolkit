@@ -41,6 +41,21 @@
   no_log: true
   notify: Restart GitLab Runner
 
+- name: Verify configured GitLab Runner binary exists
+  ansible.builtin.stat:
+    path: "{{ gitlab_runner_binary }}"
+  register: gitlab_runner_binary_stat
+
+- name: Require configured GitLab Runner binary to be executable
+  ansible.builtin.assert:
+    that:
+      - gitlab_runner_binary_stat.stat.exists
+      - gitlab_runner_binary_stat.stat.isreg
+      - gitlab_runner_binary_stat.stat.executable
+    fail_msg: >-
+      GitLab Runner binary '{{ gitlab_runner_binary }}' is missing or not
+      executable. Install the GitLab Runner package before registration.
+
 - name: Install Docker executor configuration template
   ansible.builtin.template:
     src: config.toml.j2
@@ -55,7 +70,7 @@
 - name: Register an additional GitLab Runner with Docker executor
   ansible.builtin.command:
     argv:
-      - gitlab-runner
+      - "{{ gitlab_runner_binary }}"
       - register
       - --non-interactive
       - --url
@@ -80,7 +95,7 @@
 - name: Register an additional GitLab Runner with Shell executor
   ansible.builtin.command:
     argv:
-      - gitlab-runner
+      - "{{ gitlab_runner_binary }}"
       - register
       - --non-interactive
       - --url
@@ -97,6 +112,7 @@
   no_log: true
   changed_when: true
   notify: Restart GitLab Runner
+
 - name: Ensure rootless BuildKit service AppArmor profile
   ansible.builtin.lineinfile:
     path: /etc/gitlab-runner/config.toml
